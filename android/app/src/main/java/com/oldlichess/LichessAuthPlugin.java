@@ -9,7 +9,6 @@ import android.view.Gravity;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
-import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -26,76 +25,79 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONObject;
 
+import java.net.URLDecoder;
+
 /**
- * Performs a POST to lichess from a page served by lichess itself.
+ * Signs in through a top level form POST in a WebView and reads the session id
+ * out of the resulting cookie.
  *
- * The app's own origin is http://localhost, so every request it makes is
- * cross-site. Cloudflare answers a cross-site POST to /login with a managed
- * challenge, and that response carries no Access-Control-Allow-Origin, so the
- * WebView discards it before the app can read it and fetch rejects. Running the
- * same POST from a document on https://lichess.org makes it same-origin, which
- * removes both the challenge and the CORS check.
+ * Cloudflare answers a POST to /login from this WebView with a managed
+ * challenge. lichess's own login page posts the same way (ui/bits/src/bits.auth.ts
+ * submits via fetch), so the request shape is not what trips it; the WebView
+ * itself is. A managed challenge can only be cleared by rendering it, which a
+ * fetch cannot do and a navigation can, so the credentials go out as a real
+ * form submission and Cloudflare replays it once solved.
  *
- * The UA is deliberately left at the WebView default. lila skips its Turnstile
- * check for user agents containing "Lichobile/" but also refuses to log those
- * in at all while its lichobileLogin switch is off, so this path takes the
- * other branch and answers Turnstile instead.
+ * lila then answers the html branch with a redirect and a session cookie
+ * instead of the json the app used to read. That costs nothing: play signs the
+ * cookie but does not encrypt it (conf/base.conf notes the secret is public),
+ * so the sessionId entry is readable, and it is the same value the app sends
+ * back as a header.
+ *
+ * The UA is deliberately left at the WebView default. lila skips Turnstile for
+ * user agents containing "Lichobile/" but also refuses to log those in while
+ * its lichobileLogin switch is off, so this path takes the other branch and
+ * answers Turnstile with a token of its own.
  */
 @CapacitorPlugin(name = "LichessAuth")
 public class LichessAuthPlugin extends Plugin {
 
-  private static final String BRIDGE = "OldLichessAuthBridge";
-  private static final long DEFAULT_TIMEOUT_MS = 45000;
-  private static final long REVEAL_AFTER_MS = 8000;
+  private static final String COOKIE = "lila2";
+  private static final String SESSION_KEY = "sessionId";
+  private static final long DEFAULT_TIMEOUT_MS = 90000;
+  private static final long REVEAL_AFTER_MS = 6000;
 
   @PluginMethod
-  public void post(final PluginCall call) {
-    final String path = call.getString("path");
-    // serveLogin redirects straight to the lobby when the cookie jar already
-    // holds a session, which would leave no form to read the sitekey from, so
-    // the caller passes the page to load separately from the path to POST to.
-    final String page = call.getString("page", path);
-    final String body = call.getString("body", "{}");
+  public void signIn(final PluginCall call) {
+    final String username = call.getString("username");
+    final String password = call.getString("password");
+    final String token = call.getString("token");
     final String origin = call.getString("origin", "https://lichess.org");
-    final int apiVersion = call.getInt("apiVersion", 5);
     final long timeout = call.getInt("timeout", (int) DEFAULT_TIMEOUT_MS);
 
-    if (path == null || !path.startsWith("/") || path.startsWith("//")
-      || page == null || !page.startsWith("/") || page.startsWith("//")) {
-      call.reject("A relative path beginning with a single slash is required");
+    if (username == null || password == null) {
+      call.reject("A username and password are required");
       return;
     }
 
     getActivity().runOnUiThread(new Runnable() {
       @Override
       public void run() {
-        new Session(call, origin, page, path, body, apiVersion, timeout).start();
+        new Attempt(call, origin, username, password, token, timeout).start();
       }
     });
   }
 
-  private class Session {
+  private class Attempt {
     private final PluginCall call;
     private final String origin;
-    private final String page;
-    private final String path;
-    private final String body;
-    private final int apiVersion;
+    private final String username;
+    private final String password;
+    private final String token;
     private final long timeout;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private Dialog dialog;
     private WebView webView;
-    private boolean injected = false;
+    private boolean submitted = false;
     private boolean settled = false;
 
-    Session(PluginCall call, String origin, String page, String path, String body, int apiVersion, long timeout) {
+    Attempt(PluginCall call, String origin, String username, String password, String token, long timeout) {
       this.call = call;
       this.origin = origin;
-      this.page = page;
-      this.path = path;
-      this.body = body;
-      this.apiVersion = apiVersion;
+      this.username = username;
+      this.password = password;
+      this.token = token;
       this.timeout = timeout;
     }
 
@@ -109,40 +111,22 @@ public class LichessAuthPlugin extends Plugin {
       cookies.setAcceptCookie(true);
       cookies.setAcceptThirdPartyCookies(webView, true);
 
-      webView.addJavascriptInterface(new Object() {
-        @JavascriptInterface
-        public void report(String json) {
-          onReport(json);
-        }
-      }, BRIDGE);
-
       webView.setWebViewClient(new WebViewClient() {
         @Override
         public void onPageFinished(final WebView view, String url) {
-          if (injected || url == null || !url.startsWith(origin)) return;
-          // Cloudflare may serve its interstitial at this URL first and load
-          // the real page only afterwards. The password field is what tells
-          // the two apart, and it is present on both /login and /signup.
-          view.evaluateJavascript(
-            "!!document.querySelector('input[name=\"password\"]')",
-            value -> {
-              if (!injected && "true".equals(value)) {
-                injected = true;
-                view.evaluateJavascript(buildScript(), null);
-              }
-            });
+          onPage(view, url);
         }
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-          if (request != null && request.isForMainFrame()) {
-            finish(0, "Could not reach " + origin);
+          if (request != null && request.isForMainFrame() && !submitted) {
+            fail("Could not reach " + origin);
           }
         }
       });
 
-      // Laid out and drawn so Turnstile can render, but transparent until it
-      // turns out to want a tap.
+      // Laid out and drawn so Turnstile and any challenge can run, but
+      // transparent until it turns out to want a tap.
       webView.setAlpha(0f);
 
       ProgressBar spinner = new ProgressBar(getActivity());
@@ -159,7 +143,7 @@ public class LichessAuthPlugin extends Plugin {
       dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
       dialog.setContentView(root);
       dialog.setCancelable(true);
-      dialog.setOnCancelListener(d -> finish(0, "Sign in cancelled"));
+      dialog.setOnCancelListener(d -> fail("Sign in cancelled"));
       Window window = dialog.getWindow();
       if (window != null) {
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -171,88 +155,153 @@ public class LichessAuthPlugin extends Plugin {
         if (!settled && webView != null) webView.setAlpha(1f);
       }, REVEAL_AFTER_MS);
 
-      handler.postDelayed(() -> finish(0, "Request timeout."), timeout);
+      handler.postDelayed(() -> fail("Request timeout."), timeout);
 
-      webView.loadUrl(origin + page);
+      // switch keeps serveLogin on the form rather than redirecting to the
+      // lobby when the jar still holds a session from an earlier sign in
+      webView.loadUrl(origin + "/login?switch=1");
     }
 
-    private String buildScript() {
-      String payload = JSONObject.quote(body);
-      String url = JSONObject.quote(origin + path);
-      String accept = JSONObject.quote("application/vnd.lichess.v" + apiVersion + "+json");
+    private void onPage(final WebView view, String url) {
+      if (settled) return;
+
+      String sessionId = readSessionId();
+      if (sessionId != null) {
+        succeed(sessionId);
+        return;
+      }
+
+      if (url == null || !url.startsWith(origin)) return;
+
+      if (!submitted) {
+        // Cloudflare may serve its interstitial first, so wait for the form
+        // itself rather than acting on the first page that loads.
+        view.evaluateJavascript(
+          "!!document.querySelector('input[name=\"password\"]')",
+          value -> {
+            if (!submitted && !settled && "true".equals(value)) {
+              submitted = true;
+              view.evaluateJavascript(buildSubmitScript(), null);
+            }
+          });
+        return;
+      }
+
+      // Back on a page after submitting and with no session cookie: either the
+      // challenge is still in play, or lila re-rendered the form with an error.
+      view.evaluateJavascript(
+        "(function(){"
+          + "var f = document.querySelector('input[name=\"password\"]');"
+          + "if (!f) return '';"
+          + "var e = document.querySelector('.form-group.is-invalid .form-help, .error:not(.none)');"
+          + "return (e && e.textContent.trim()) || 'unknown';"
+          + "})()",
+        value -> {
+          if (settled || value == null || "null".equals(value)) return;
+          String message = stripJsString(value);
+          if (message.isEmpty()) return;
+          fail("unknown".equals(message) ? "Sign in was refused." : message);
+        });
+    }
+
+    private String buildSubmitScript() {
+      String u = JSONObject.quote(username);
+      String p = JSONObject.quote(password);
+      String t = token == null ? "null" : JSONObject.quote(token);
 
       return "(async function(){\n"
-        + "  var report = function(o){ try { " + BRIDGE + ".report(JSON.stringify(o)) } catch (e) {} };\n"
-        + "  var turnstile = 'off';\n"
-        + "  try {\n"
-        + "    var payload = JSON.parse(" + payload + ");\n"
-        + "    var el = document.querySelector('.cf-turnstile');\n"
-        + "    if (el && window.turnstile && el.dataset.sitekey) {\n"
-        + "      turnstile = 'failed';\n"
-        + "      var token = await new Promise(function(resolve){\n"
-        + "        var done = false;\n"
-        + "        var settle = function(v){ if (!done) { done = true; resolve(v) } };\n"
-        // long enough that a challenge needing a tap is still answerable after
-        // the WebView fades in
-        + "        setTimeout(function(){ settle(null) }, 25000);\n"
-        + "        var host = document.createElement('div');\n"
-        + "        if (el.parentNode) el.parentNode.insertBefore(host, el);\n"
-        + "        else document.body.appendChild(host);\n"
-        + "        try {\n"
+        + "  var add = function(f, n, v){\n"
+        + "    var i = document.createElement('input');\n"
+        + "    i.type = 'hidden'; i.name = n; i.value = v; f.appendChild(i);\n"
+        + "  };\n"
+        + "  var tt = null;\n"
+        + "  var el = document.querySelector('.cf-turnstile');\n"
+        + "  if (el && window.turnstile && el.dataset.sitekey) {\n"
+        + "    tt = await new Promise(function(resolve){\n"
+        + "      var done = false;\n"
+        + "      var settle = function(v){ if (!done) { done = true; resolve(v) } };\n"
+        + "      setTimeout(function(){ settle(null) }, 25000);\n"
+        + "      var host = document.createElement('div');\n"
+        + "      if (el.parentNode) el.parentNode.insertBefore(host, el);\n"
+        + "      else document.body.appendChild(host);\n"
+        + "      try {\n"
         // default execution mode runs the challenge on render and calls back
-        // with the token; calling execute() here instead throws
-        + "          window.turnstile.render(host, {\n"
-        + "            sitekey: el.dataset.sitekey,\n"
-        + "            callback: settle,\n"
-        + "            'error-callback': function(){ settle(null) },\n"
-        + "            'timeout-callback': function(){ settle(null) }\n"
-        + "          });\n"
-        + "        } catch (e) { settle(null) }\n"
-        + "      });\n"
-        + "      if (token) { payload['cf-turnstile-response'] = token; turnstile = 'ok' }\n"
-        + "    }\n"
-        + "    var r = await fetch(" + url + ", {\n"
-        + "      method: 'POST',\n"
-        + "      credentials: 'include',\n"
-        + "      headers: {\n"
-        + "        'Accept': " + accept + ",\n"
-        + "        'Content-Type': 'application/json; charset=UTF-8',\n"
-        + "        'X-Requested-With': 'XMLHttpRequest'\n"
-        + "      },\n"
-        + "      body: JSON.stringify(payload)\n"
+        // with the token; execute() is only for execution: 'execute'
+        + "        window.turnstile.render(host, {\n"
+        + "          sitekey: el.dataset.sitekey,\n"
+        + "          callback: settle,\n"
+        + "          'error-callback': function(){ settle(null) },\n"
+        + "          'timeout-callback': function(){ settle(null) }\n"
+        + "        });\n"
+        + "      } catch (e) { settle(null) }\n"
         + "    });\n"
-        + "    report({\n"
-        + "      status: r.status,\n"
-        + "      body: await r.text(),\n"
-        + "      cf: r.headers.get('cf-mitigated') || '',\n"
-        + "      turnstile: turnstile\n"
-        + "    });\n"
-        + "  } catch (e) {\n"
-        + "    report({ status: 0, body: String((e && e.message) || e), cf: '', turnstile: turnstile });\n"
         + "  }\n"
+        + "  var f = document.createElement('form');\n"
+        + "  f.method = 'POST';\n"
+        + "  f.action = '/login';\n"
+        + "  f.style.display = 'none';\n"
+        + "  add(f, 'username', " + u + ");\n"
+        + "  add(f, 'password', " + p + ");\n"
+        + "  var tok = " + t + ";\n"
+        + "  if (tok) add(f, 'token', tok);\n"
+        + "  if (tt) add(f, 'cf-turnstile-response', tt);\n"
+        + "  document.body.appendChild(f);\n"
+        // a real navigation, so Cloudflare can render a challenge and replay
+        // this POST once it is cleared
+        + "  f.submit();\n"
         + "})()";
     }
 
-    private void onReport(String json) {
-      JSObject parsed;
-      try {
-        parsed = new JSObject(json);
-      } catch (Exception e) {
-        finish(0, "Malformed response from the sign in page");
-        return;
+    private String readSessionId() {
+      String header = CookieManager.getInstance().getCookie(origin);
+      if (header == null) return null;
+      for (String cookie : header.split(";")) {
+        String trimmed = cookie.trim();
+        if (!trimmed.startsWith(COOKIE + "=")) continue;
+        String value = trimmed.substring(COOKIE.length() + 1);
+        int dash = value.indexOf('-');
+        if (dash >= 0) value = value.substring(dash + 1);
+        for (String pair : value.split("&")) {
+          int eq = pair.indexOf('=');
+          if (eq <= 0) continue;
+          if (!SESSION_KEY.equals(decode(pair.substring(0, eq)))) continue;
+          String id = decode(pair.substring(eq + 1));
+          if (!id.isEmpty()) return id;
+        }
       }
-      final int status = parsed.optInt("status", 0);
-      final String responseBody = parsed.optString("body", "");
-      final String cf = parsed.optString("cf", "");
-      final String turnstile = parsed.optString("turnstile", "");
-      handler.post(() -> finish(status, responseBody, cf, turnstile));
+      return null;
     }
 
-    private void finish(int status, String responseBody) {
-      finish(status, responseBody, "", "");
+    private String decode(String s) {
+      try {
+        return URLDecoder.decode(s, "UTF-8");
+      } catch (Exception e) {
+        return s;
+      }
     }
 
-    private void finish(int status, String responseBody, String cf, String turnstile) {
+    private String stripJsString(String value) {
+      if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+        try {
+          return new JSONObject("{\"v\":" + value + "}").optString("v", "");
+        } catch (Exception e) {
+          return value.substring(1, value.length() - 1);
+        }
+      }
+      return value;
+    }
+
+    private void succeed(String sessionId) {
+      JSObject result = new JSObject();
+      result.put("sessionId", sessionId);
+      settle(result, null);
+    }
+
+    private void fail(String message) {
+      settle(null, message);
+    }
+
+    private void settle(JSObject result, String error) {
       if (settled) return;
       settled = true;
       handler.removeCallbacksAndMessages(null);
@@ -260,7 +309,6 @@ public class LichessAuthPlugin extends Plugin {
       CookieManager.getInstance().flush();
 
       if (webView != null) {
-        webView.removeJavascriptInterface(BRIDGE);
         webView.stopLoading();
         ViewGroup parent = (ViewGroup) webView.getParent();
         if (parent != null) parent.removeView(webView);
@@ -273,12 +321,8 @@ public class LichessAuthPlugin extends Plugin {
         dialog = null;
       }
 
-      JSObject result = new JSObject();
-      result.put("status", status);
-      result.put("body", responseBody);
-      result.put("cf", cf);
-      result.put("turnstile", turnstile);
-      call.resolve(result);
+      if (result != null) call.resolve(result);
+      else call.reject(error == null ? "Sign in failed" : error);
     }
   }
 }

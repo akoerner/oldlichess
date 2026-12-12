@@ -3,8 +3,8 @@ import { Device } from '@capacitor/device'
 import throttle from 'lodash-es/throttle'
 import redraw from './utils/redraw'
 import signals from './signals'
-import { SESSION_ID_KEY, fetchJSON, fetchText } from './http'
-import { postAuthJSON } from './nativeAuth'
+import { ErrorResponse, SESSION_ID_KEY, fetchJSON, fetchText } from './http'
+import { shouldRetryInWebView, webViewSignIn } from './nativeAuth'
 import { hasNetwork, handleXhrError, serializeQueryParameters } from './utils'
 import { getAtPath, setAtPath, pick } from './utils/object'
 import i18n from './i18n'
@@ -218,11 +218,22 @@ function isSession(data: Session | LobbyData | SignupData): data is Session {
 }
 
 function login(username: string, password: string, token: string | null): Promise<Session> {
-  return postAuthJSON<Session | LobbyData>('/login', JSON.stringify({
-    username,
-    password,
-    token,
-  }))
+  return fetchJSON<Session | LobbyData>('/login', {
+    method: 'POST',
+    body: JSON.stringify({
+      username,
+      password,
+      token,
+    })
+  }, true)
+  .catch((err: ErrorResponse) => {
+    if (!shouldRetryInWebView(err)) throw err
+    return webViewSignIn(username, password, token)
+    .then(sessionId => {
+      storage.set(SESSION_ID_KEY, sessionId)
+      return rememberLogin()
+    })
+  })
   .then(data => {
     if (isSession(data)) {
       session = data
@@ -266,12 +277,15 @@ function signup(
   email: string,
   password: string
 ): Promise<SignupData> {
-  return postAuthJSON<SignupData>('/signup', JSON.stringify({
-    username,
-    email,
-    password,
-    'can-confirm': true
-  }))
+  return fetchJSON<SignupData>('/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      username,
+      email,
+      password,
+      'can-confirm': true
+    })
+  }, true)
   .then(d => {
     if (isSession(d)) {
       session = d
