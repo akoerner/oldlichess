@@ -13,6 +13,7 @@ import i18n from '../i18n'
 import router from '../router'
 import { closeIcon } from './shared/icons'
 import signupModal from './signupModal'
+import { canSignInWithWebView } from '../nativeAuth'
 
 let isOpen = false
 let loading = false
@@ -32,7 +33,7 @@ export default {
         h('h2', i18n('signIn'))
       ]),
       h('div.modal_content', [
-        h('form.defaultForm.login', {
+        canSignInWithWebView() ? renderWebViewSignIn() : h('form.defaultForm.login', {
           onsubmit: onLogin
         }, [
           formError && !isTotpError(formError) ?  h('div.form-error', formError) : null,
@@ -90,6 +91,45 @@ export default {
   }
 }
 
+function renderWebViewSignIn() {
+  return h('div.defaultForm.webViewSignIn', [
+    formError ? h('div.form-error', formError) : null,
+    h('p.webViewSignInHelp', 'The lichess.org sign in page opens here. Two factor codes, password reset and registration all work on it.'),
+    h('div.submit', [
+      h('button.defaultButton', {
+        disabled: loading,
+        oncreate: helper.ontap(onWebViewLogin),
+      }, i18n('signIn'))
+    ])
+  ])
+}
+
+function onWebViewLogin() {
+  if (loading) return
+  loading = true
+  formError = null
+  redraw()
+  session.webViewLogin()
+  .then(onLoggedIn)
+  .catch((err: ErrorResponse) => {
+    loading = false
+    formError = typeof err.body === 'string' ? err.body : 'Sign in failed'
+    redraw()
+  })
+}
+
+function onLoggedIn() {
+  loading = false
+  close()
+  signals.afterLogin.dispatch()
+  redraw()
+  // reconnect socket to refresh friends...
+  socket.reconnectCurrent()
+  push.register()
+  challengesApi.refresh()
+  session.refresh()
+}
+
 function onLogin(e: Event) {
   if (loading) return false
   e.preventDefault()
@@ -102,17 +142,7 @@ function onLogin(e: Event) {
   Keyboard.hide()
   loading = true
   session.login(username, password, token)
-  .then(() => {
-    loading = false
-    close()
-    signals.afterLogin.dispatch()
-    redraw()
-    // reconnect socket to refresh friends...
-    socket.reconnectCurrent()
-    push.register()
-    challengesApi.refresh()
-    session.refresh()
-  })
+  .then(onLoggedIn)
   .catch((err: ErrorResponse) => {
     loading = false
     if (err.body.ipban) {

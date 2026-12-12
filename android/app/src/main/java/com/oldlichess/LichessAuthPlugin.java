@@ -6,6 +6,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
@@ -23,67 +24,44 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
-import org.json.JSONObject;
-
 import java.net.URLDecoder;
 
 /**
- * Signs in through a top level form POST in a WebView and reads the session id
+ * Signs in on lichess's own login page in a WebView and reads the session id
  * out of the resulting cookie.
  *
- * Cloudflare answers a POST to /login from this WebView with a managed
- * challenge. lichess's own login page posts the same way (ui/bits/src/bits.auth.ts
- * submits via fetch), so the request shape is not what trips it; the WebView
- * itself is. A managed challenge can only be cleared by rendering it, which a
- * fetch cannot do and a navigation can, so the credentials go out as a real
- * form submission and Cloudflare replays it once solved.
+ * Posting credentials from the app does not work any more: Cloudflare answers
+ * a POST to /login from this WebView with a managed challenge, which only
+ * clears by being rendered, and clearing it re-issues the url as a GET so the
+ * body is lost. Driving lichess's page instead means its own script answers
+ * Turnstile, and two factor, password reset and registration come along for
+ * free.
  *
- * lila then answers the html branch with a redirect and a session cookie
- * instead of the json the app used to read. That costs nothing: play signs the
- * cookie but does not encrypt it (conf/base.conf notes the secret is public),
- * so the sessionId entry is readable, and it is the same value the app sends
- * back as a header.
+ * lila signs the session cookie but does not encrypt it (conf/base.conf notes
+ * the secret is public), so the sessionId entry is readable, and it is the
+ * same value the app sends back as a header.
  *
- * The UA is deliberately left at the WebView default. lila skips Turnstile for
- * user agents containing "Lichobile/" but also refuses to log those in while
- * its lichobileLogin switch is off, so this path takes the other branch and
- * answers Turnstile with a token of its own.
+ * The cookie is polled rather than read on navigation because lichess submits
+ * the form with fetch (ui/bits/src/bits.auth.ts), so it can be set without any
+ * page load of its own.
  */
 @CapacitorPlugin(name = "LichessAuth")
 public class LichessAuthPlugin extends Plugin {
 
   private static final String COOKIE = "lila2";
   private static final String SESSION_KEY = "sessionId";
-  private static final int MAX_ATTEMPTS = 3;
-
-  /** "" off the form, the error text on it, or "unknown" when it carries none. */
-  private static final String PROBE =
-    "(function(){"
-      + "var f = document.querySelector('input[name=\"password\"]');"
-      + "if (!f) return '';"
-      + "var e = document.querySelector('.form-group.is-invalid .form-help, .error:not(.none)');"
-      + "return (e && e.textContent.trim()) || 'unknown';"
-      + "})()";
-  private static final long DEFAULT_TIMEOUT_MS = 90000;
-  private static final long REVEAL_AFTER_MS = 6000;
+  private static final long POLL_MS = 400;
+  private static final long DEFAULT_TIMEOUT_MS = 300000;
 
   @PluginMethod
   public void signIn(final PluginCall call) {
-    final String username = call.getString("username");
-    final String password = call.getString("password");
-    final String token = call.getString("token");
     final String origin = call.getString("origin", "https://lichess.org");
     final long timeout = call.getInt("timeout", (int) DEFAULT_TIMEOUT_MS);
-
-    if (username == null || password == null) {
-      call.reject("A username and password are required");
-      return;
-    }
 
     getActivity().runOnUiThread(new Runnable() {
       @Override
       public void run() {
-        new Attempt(call, origin, username, password, token, timeout).start();
+        new Attempt(call, origin, timeout).start();
       }
     });
   }
@@ -91,24 +69,16 @@ public class LichessAuthPlugin extends Plugin {
   private class Attempt {
     private final PluginCall call;
     private final String origin;
-    private final String username;
-    private final String password;
-    private final String token;
     private final long timeout;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private Dialog dialog;
     private WebView webView;
-    private boolean submitted = false;
     private boolean settled = false;
-    private int attempts = 0;
 
-    Attempt(PluginCall call, String origin, String username, String password, String token, long timeout) {
+    Attempt(PluginCall call, String origin, long timeout) {
       this.call = call;
       this.origin = origin;
-      this.username = username;
-      this.password = password;
-      this.token = token;
       this.timeout = timeout;
     }
 
@@ -124,20 +94,20 @@ public class LichessAuthPlugin extends Plugin {
 
       webView.setWebViewClient(new WebViewClient() {
         @Override
-        public void onPageFinished(final WebView view, String url) {
-          onPage(view, url);
+        public void onPageFinished(WebView view, String url) {
+          if (!settled && view != null) view.setAlpha(1f);
+          check();
         }
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-          if (request != null && request.isForMainFrame() && !submitted) {
+          if (request != null && request.isForMainFrame() && readSessionId() == null) {
             fail("Could not reach " + origin);
           }
         }
       });
 
-      // Laid out and drawn so Turnstile and any challenge can run, but
-      // transparent until it turns out to want a tap.
+      // hidden only until the page has something to show
       webView.setAlpha(0f);
 
       ProgressBar spinner = new ProgressBar(getActivity());
@@ -155,6 +125,18 @@ public class LichessAuthPlugin extends Plugin {
       dialog.setContentView(root);
       dialog.setCancelable(true);
       dialog.setOnCancelListener(d -> fail("Sign in cancelled"));
+      // back walks the page history first, so password reset and registration
+      // are escapable without dropping the whole attempt
+      dialog.setOnKeyListener((d, keyCode, event) -> {
+        if (keyCode == KeyEvent.KEYCODE_BACK
+          && event.getAction() == KeyEvent.ACTION_UP
+          && webView != null
+          && webView.canGoBack()) {
+          webView.goBack();
+          return true;
+        }
+        return false;
+      });
       Window window = dialog.getWindow();
       if (window != null) {
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -162,109 +144,24 @@ public class LichessAuthPlugin extends Plugin {
       }
       dialog.show();
 
-      handler.postDelayed(() -> {
-        if (!settled && webView != null) webView.setAlpha(1f);
-      }, REVEAL_AFTER_MS);
+      handler.postDelayed(() -> fail("Sign in timed out"), timeout);
+      poll();
 
-      handler.postDelayed(() -> fail("Request timeout."), timeout);
-
-      // switch keeps serveLogin on the form rather than redirecting to the
-      // lobby when the jar still holds a session from an earlier sign in
       webView.loadUrl(origin + "/login?switch=1");
     }
 
-    private void onPage(final WebView view, String url) {
+    private void poll() {
       if (settled) return;
+      if (check()) return;
+      handler.postDelayed(this::poll, POLL_MS);
+    }
 
+    private boolean check() {
+      if (settled) return true;
       String sessionId = readSessionId();
-      if (sessionId != null) {
-        succeed(sessionId);
-        return;
-      }
-
-      if (url == null || !url.startsWith(origin)) return;
-
-      if (!submitted) {
-        // Cloudflare may serve its interstitial first, so wait for the form
-        // itself rather than acting on the first page that loads.
-        view.evaluateJavascript(
-          "!!document.querySelector('input[name=\"password\"]')",
-          value -> {
-            if (!submitted && !settled && "true".equals(value)) submit(view);
-          });
-        return;
-      }
-
-      // Back on a page after submitting and with no session cookie: either the
-      // challenge is still in play, or lila re-rendered the form with an error.
-      view.evaluateJavascript(PROBE, value -> {
-        if (settled || value == null || "null".equals(value)) return;
-        String message = stripJsString(value);
-        if (message.isEmpty()) return;
-        if ("unknown".equals(message)) {
-          // The form again with nothing wrong on it. Cloudflare clears a
-          // challenge by re-issuing the original url as a GET, so the post body
-          // is gone, but the clearance cookie it set lets the next one through.
-          if (attempts < MAX_ATTEMPTS) submit(view);
-          else fail("Cloudflare challenge did not clear after " + attempts + " attempts.");
-          return;
-        }
-        fail(message);
-      });
-    }
-
-    private void submit(WebView view) {
-      submitted = true;
-      attempts++;
-      view.evaluateJavascript(buildSubmitScript(), null);
-    }
-
-    private String buildSubmitScript() {
-      String u = JSONObject.quote(username);
-      String p = JSONObject.quote(password);
-      String t = token == null ? "null" : JSONObject.quote(token);
-
-      return "(async function(){\n"
-        + "  var add = function(f, n, v){\n"
-        + "    var i = document.createElement('input');\n"
-        + "    i.type = 'hidden'; i.name = n; i.value = v; f.appendChild(i);\n"
-        + "  };\n"
-        + "  var tt = null;\n"
-        + "  var el = document.querySelector('.cf-turnstile');\n"
-        + "  if (el && window.turnstile && el.dataset.sitekey) {\n"
-        + "    tt = await new Promise(function(resolve){\n"
-        + "      var done = false;\n"
-        + "      var settle = function(v){ if (!done) { done = true; resolve(v) } };\n"
-        + "      setTimeout(function(){ settle(null) }, 25000);\n"
-        + "      var host = document.createElement('div');\n"
-        + "      if (el.parentNode) el.parentNode.insertBefore(host, el);\n"
-        + "      else document.body.appendChild(host);\n"
-        + "      try {\n"
-        // default execution mode runs the challenge on render and calls back
-        // with the token; execute() is only for execution: 'execute'
-        + "        window.turnstile.render(host, {\n"
-        + "          sitekey: el.dataset.sitekey,\n"
-        + "          callback: settle,\n"
-        + "          'error-callback': function(){ settle(null) },\n"
-        + "          'timeout-callback': function(){ settle(null) }\n"
-        + "        });\n"
-        + "      } catch (e) { settle(null) }\n"
-        + "    });\n"
-        + "  }\n"
-        + "  var f = document.createElement('form');\n"
-        + "  f.method = 'POST';\n"
-        + "  f.action = '/login';\n"
-        + "  f.style.display = 'none';\n"
-        + "  add(f, 'username', " + u + ");\n"
-        + "  add(f, 'password', " + p + ");\n"
-        + "  var tok = " + t + ";\n"
-        + "  if (tok) add(f, 'token', tok);\n"
-        + "  if (tt) add(f, 'cf-turnstile-response', tt);\n"
-        + "  document.body.appendChild(f);\n"
-        // a real navigation, so Cloudflare can render a challenge and replay
-        // this POST once it is cleared
-        + "  f.submit();\n"
-        + "})()";
+      if (sessionId == null) return false;
+      succeed(sessionId);
+      return true;
     }
 
     private String readSessionId() {
@@ -295,17 +192,6 @@ public class LichessAuthPlugin extends Plugin {
       }
     }
 
-    private String stripJsString(String value) {
-      if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
-        try {
-          return new JSONObject("{\"v\":" + value + "}").optString("v", "");
-        } catch (Exception e) {
-          return value.substring(1, value.length() - 1);
-        }
-      }
-      return value;
-    }
-
     private void succeed(String sessionId) {
       JSObject result = new JSObject();
       result.put("sessionId", sessionId);
@@ -332,6 +218,7 @@ public class LichessAuthPlugin extends Plugin {
       }
       if (dialog != null) {
         dialog.setOnCancelListener(null);
+        dialog.setOnKeyListener(null);
         if (dialog.isShowing()) dialog.dismiss();
         dialog = null;
       }

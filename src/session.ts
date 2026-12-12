@@ -3,8 +3,8 @@ import { Device } from '@capacitor/device'
 import throttle from 'lodash-es/throttle'
 import redraw from './utils/redraw'
 import signals from './signals'
-import { ErrorResponse, SESSION_ID_KEY, fetchJSON, fetchText } from './http'
-import { shouldRetryInWebView, webViewSignIn } from './nativeAuth'
+import { SESSION_ID_KEY, fetchJSON, fetchText } from './http'
+import { webViewSignIn } from './nativeAuth'
 import { hasNetwork, handleXhrError, serializeQueryParameters } from './utils'
 import { getAtPath, setAtPath, pick } from './utils/object'
 import i18n from './i18n'
@@ -226,14 +226,6 @@ function login(username: string, password: string, token: string | null): Promis
       token,
     })
   }, true)
-  .catch((err: ErrorResponse) => {
-    if (!shouldRetryInWebView(err)) throw err
-    return webViewSignIn(username, password, token)
-    .then(sessionId => {
-      storage.set(SESSION_ID_KEY, sessionId)
-      return rememberLogin()
-    })
-  })
   .then(data => {
     if (isSession(data)) {
       session = data
@@ -246,6 +238,20 @@ function login(username: string, password: string, token: string | null): Promis
     } else {
       throw { ipban: true }
     }
+  })
+}
+
+// Signs in on lichess's own page, then picks the session up with the stored id
+// exactly as a cold start does.
+function webViewLogin(): Promise<Session> {
+  return webViewSignIn()
+  .then(sessionId => {
+    storage.set(SESSION_ID_KEY, sessionId)
+    return rememberLogin()
+  })
+  .then(data => {
+    sendUUID()
+    return data
   })
 }
 
@@ -358,6 +364,7 @@ export default {
   logout,
   signup,
   login: throttle(login, 1000),
+  webViewLogin: throttle(webViewLogin, 1000),
   rememberLogin: throttle(rememberLogin, 1000),
   restoreStoredSession,
   refresh: throttle(refresh, 1000),
