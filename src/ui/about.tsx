@@ -19,7 +19,7 @@ export default {
     return layout.free(
       header,
       <div class="aboutBody native_scroller page">
-        <p class="about_disclaimer"><strong>oldlichess is an unofficial fork of the discontinued lichess mobile app, maintained by akoerner.</strong> It is not affiliated with, endorsed by, or supported by lichess.org. Do not report problems with this app to the lichess team; use the {externalLink('fork issue tracker', 'https://github.com/akoerner/lichobile/issues')} instead.</p>
+        <p class="about_disclaimer"><strong>oldlichess is an unofficial fork of the discontinued lichess mobile app, maintained by akoerner.</strong> It is not affiliated with, endorsed by, or supported by lichess.org. Do not report problems with this app to the lichess team; use the {externalLink('fork issue tracker', 'https://github.com/akoerner/oldlichess/issues')} instead.</p>
 
         <p>Everything below describes lichess.org itself, the service this app connects to.</p>
 
@@ -46,7 +46,7 @@ export default {
         <h2>Links</h2>
 
           <ul className="about_links">
-            <li>{externalLink('Github (this fork)', 'https://github.com/akoerner/lichobile')}</li>
+            <li>{externalLink('Github (this fork)', 'https://github.com/akoerner/oldlichess')}</li>
             <li>{externalLink('Github (original lichobile)', 'https://github.com/lichess-org/lichobile')}</li>
             <li>{externalLink('Contribute', 'https://lichess.org/help/contribute')}</li>
             { Capacitor.platform !== 'ios' ?

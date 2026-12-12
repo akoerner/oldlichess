@@ -7,7 +7,7 @@
 # repo_url has to match where the repo is actually served, otherwise the
 # F-Droid client will refuse to update from it.
 
-repo_url: https://akoerner.github.io/lichobile/fdroid/repo
+repo_url: https://akoerner.github.io/oldlichess/fdroid/repo
 repo_name: oldlichess
 repo_description: >-
   Unofficial fork of the old lichess.org mobile app (lichobile), maintained by

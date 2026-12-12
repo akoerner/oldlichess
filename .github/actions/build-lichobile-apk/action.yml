@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-action.json
 name: Lichobile APK
-description: Build a Debug APK of Lichobile Android app
+description: Build a Debug APK of the Android app
 
 inputs:
   artifactName:
@@ -16,9 +16,9 @@ runs:
   using: "composite"
   steps:
       - name: Set up Node.js
-        uses: actions/setup-node@v2
+        uses: actions/setup-node@v7
         with:
-          node-version: '16'
+          node-version: '22'
           cache: 'npm'
       - name: Install Dependencies
         shell: bash
@@ -31,27 +31,36 @@ runs:
         run: |
           npm run patch-nonfree
           git diff
-      - name: Build web
+      # evaluate.cpp embeds the default net with incbin, so it has to be in
+      # stockfish/src before ndk-build runs. The repo's fetch-nnue script also
+      # copies it into ios/App/Pods, which does not exist on a Linux runner.
+      - name: Fetch Stockfish NNUE net
         shell: bash
-        run: npm run build
+        run: cd node_modules/capacitor-stockfish/stockfish/src && make net
       - name: Setup JDK
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
           cache: 'gradle'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platforms;android-32
+            build-tools;32.0.0
+            ndk;23.1.7779620
+      - name: Build web
+        shell: bash
+        run: npm run build
       - name: Sync android capacitor
         shell: bash
         run: npx cap update android
-      - name: Prepare build
-        shell: bash
-        run: npm run fetch-nnue
       - name: Build APKs
         working-directory: ./android
         shell: bash
-        run: |
-          ./gradlew assembleDebug
-      - uses: actions/upload-artifact@v2
+        run: ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifactName }}
           path: |

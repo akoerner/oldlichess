@@ -2,8 +2,8 @@ Categories:
   - Games
 License: GPL-3.0-or-later
 AuthorName: akoerner
-SourceCode: https://github.com/akoerner/lichobile
-IssueTracker: https://github.com/akoerner/lichobile/issues
+SourceCode: https://github.com/akoerner/oldlichess
+IssueTracker: https://github.com/akoerner/oldlichess/issues
 
 Name: oldlichess
 Summary: Unofficial fork of the old lichess mobile app

@@ -9,7 +9,7 @@ favour of a [rewrite](https://github.com/lichess-org/mobile). It exists for
 people who still prefer the old client.
 
 It is maintained by [akoerner](https://github.com/akoerner) at
-[akoerner/lichobile](https://github.com/akoerner/lichobile), and is not
+[akoerner/oldlichess](https://github.com/akoerner/oldlichess), and is not
 affiliated with or endorsed by lichess.org. Do not report bugs from this build
 to the lichess issue tracker.
 

@@ -16,14 +16,14 @@ jobs:
     name: Generate debug APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/build-lichobile-apk
 
   freeApk:
     name: Generate free debug APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/build-lichobile-apk
         with:
           artifactName: "debugFreeApk"
