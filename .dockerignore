@@ -1,0 +1,17 @@
+.git
+node_modules
+dist
+build
+*.tar.gz
+portfolio.png
+www/*.js
+www/*.js.map
+www/index.html
+www/css/compiled
+www/i18n/date
+android/build
+android/.gradle
+android/app/build
+android/app/src/main/assets/public
+ios/App/App/public
+ios/App/Pods

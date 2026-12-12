@@ -1,0 +1,262 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, without the leading v (e.g. 8.0.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build signed APK
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      apk: ${{ steps.version.outputs.apk }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version='${{ inputs.version }}'
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::'$version' is not a x.y.z version"; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "apk=oldlichess-$version.apk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - run: npm ci
+
+      # writes package.json, then the version lifecycle script propagates it
+      # to AndroidManifest.xml (versionName + versionCode) and the user agent
+      - name: Set version
+        run: npm version "${{ steps.version.outputs.version }}" --no-git-tag-version --allow-same-version
+
+      # drops the Firebase and Google Play Services dependencies and suffixes
+      # the applicationId with .free
+      - name: Remove non-free dependencies
+        env:
+          PATCH_NONFREE_FORCE: '1'
+        run: npm run patch-nonfree
+
+      # evaluate.cpp embeds the default net with incbin, so it has to be in
+      # stockfish/src before ndk-build runs
+      - name: Fetch Stockfish NNUE net
+        run: cd node_modules/capacitor-stockfish/stockfish/src && make net
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platforms;android-32
+            build-tools;32.0.0
+            ndk;23.1.7779620
+
+      - name: Build web app
+        run: |
+          APP_MODE=release APP_CONFIG=prod npm run build
+          npx cap update android
+
+      - name: Write signing config
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::ANDROID_KEYSTORE_B64 is not set. An unsigned APK is of no use to F-Droid or Obtainium."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/release.jks"
+            echo "storePassword=$STORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > android/keystore.properties
+
+      - name: Assemble release APK
+        working-directory: ./android
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Check the non-free dependencies really are gone
+        working-directory: ./android/app/build/outputs/apk/release
+        run: |
+          dexdump=$(find "$ANDROID_HOME/build-tools" -name dexdump | sort -r | head -1)
+          ! "$dexdump" app-release.apk | grep 'Class descriptor' | grep -q 'com/google/firebase'
+          ! "$dexdump" app-release.apk | grep 'Class descriptor' | grep -q 'com/google/android/gms'
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk \
+             "out/${{ steps.version.outputs.apk }}"
+          cd out
+          sha256sum "${{ steps.version.outputs.apk }}" > "${{ steps.version.outputs.apk }}.sha256"
+
+      - name: Clean up signing material
+        if: always()
+        run: rm -f android/keystore.properties "$RUNNER_TEMP/release.jks"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/
+          retention-days: 7
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: out
+
+      # Obtainium reads the releases API and picks APK assets off the newest
+      # non-draft release, so this is all it needs
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if ! git rev-parse "$tag" >/dev/null 2>&1; then
+            git tag "$tag"
+            git push origin "$tag"
+          fi
+          gh release create "$tag" \
+            --title "$VERSION" \
+            --notes "Unofficial build of oldlichess $VERSION." \
+            --latest \
+            out/*
+
+  fdroid:
+    name: Update F-Droid repository
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout published pages
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: pages
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: out
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: build-tools;32.0.0
+
+      - name: Install fdroidserver
+        run: |
+          pipx install fdroidserver
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/fdroid" --version
+
+      - name: Assemble repo inputs
+        env:
+          FDROID_KEYSTORE_B64: ${{ secrets.FDROID_KEYSTORE_B64 }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+          FDROID_KEYSTORE_PASS: ${{ secrets.FDROID_KEYSTORE_PASS }}
+          FDROID_KEY_PASS: ${{ secrets.FDROID_KEY_PASS }}
+        run: |
+          if [ -z "$FDROID_KEYSTORE_B64" ]; then
+            echo "::error::FDROID_KEYSTORE_B64 is not set. The repo index has to be signed."
+            exit 1
+          fi
+          mkdir -p fdroid/repo
+          # carry forward everything already published, so older versions stay
+          # installable and the index keeps its history
+          if [ -d pages/fdroid/repo ]; then
+            find pages/fdroid/repo -maxdepth 1 -name '*.apk' -exec cp -n {} fdroid/repo/ \;
+          fi
+          cp out/*.apk fdroid/repo/
+          printf '%s' "$FDROID_KEYSTORE_B64" | base64 -d > fdroid/keystore.jks
+          # fdroid update signs the index with apksigner and dies with
+          # KeyError: 'apksigner' if it cannot find it; build-tools is not on
+          # PATH, so point at it explicitly
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -r | head -1)
+          if [ -z "$apksigner" ]; then
+            echo "::error::apksigner not found under $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          {
+            echo "keystore: $PWD/fdroid/keystore.jks"
+            echo "repo_keyalias: $FDROID_KEY_ALIAS"
+            echo "keystorepass: $FDROID_KEYSTORE_PASS"
+            echo "keypass: $FDROID_KEY_PASS"
+            echo "apksigner: $apksigner"
+          } >> fdroid/config.yml
+          chmod 600 fdroid/config.yml
+
+      - name: Build repo index
+        working-directory: ./fdroid
+        run: |
+          fdroid update --create-metadata --pretty
+          fdroid readmeta
+
+      - name: Read repo fingerprint
+        working-directory: ./fdroid
+        run: |
+          fp=$(python3 -c "import json;print(json.load(open('repo/index-v1.json'))['repo'].get('fingerprint',''))" 2>/dev/null || true)
+          echo "Repo fingerprint: ${fp:-see fdroid update output above}"
+
+      - name: Publish to gh-pages
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          rm -f fdroid/keystore.jks
+          mkdir -p pages/fdroid
+          rm -rf pages/fdroid/repo
+          cp -r fdroid/repo pages/fdroid/repo
+          cd pages
+          if [ ! -d .git ]; then
+            git init -b gh-pages
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+          touch .nojekyll
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m "oldlichess $VERSION" || { echo "nothing to publish"; exit 0; }
+          git push origin HEAD:gh-pages

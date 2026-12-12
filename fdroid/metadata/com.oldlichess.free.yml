@@ -1,0 +1,23 @@
+Categories:
+  - Games
+License: GPL-3.0-or-later
+AuthorName: akoerner
+SourceCode: https://github.com/akoerner/lichobile
+IssueTracker: https://github.com/akoerner/lichobile/issues
+
+Name: oldlichess
+Summary: Unofficial fork of the old lichess mobile app
+
+Description: |-
+  An unofficial fork of lichobile, the old lichess.org mobile app, which
+  upstream retired in favour of a rewrite. It exists for people who still
+  prefer the old client.
+
+  It is not affiliated with, endorsed by, or supported by lichess.org. Do not
+  report problems with this app to the lichess team.
+
+  Differences from upstream:
+
+  * the end-of-life and "please upgrade" dialogs are gone
+  * Firebase and Google Play Services are stripped out, so there is no push notification support
+  * the board editor accepts PGN as well as FEN

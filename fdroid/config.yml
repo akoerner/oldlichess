@@ -1,0 +1,22 @@
+# Config for the self-hosted F-Droid repository.
+#
+# The signing settings (keystore, repo_keyalias, keystorepass, keypass) and
+# the apksigner path are appended by .github/workflows/release.yml from
+# repository secrets, and are deliberately absent here.
+#
+# repo_url has to match where the repo is actually served, otherwise the
+# F-Droid client will refuse to update from it.
+
+repo_url: https://akoerner.github.io/lichobile/fdroid/repo
+repo_name: oldlichess
+repo_description: >-
+  Unofficial fork of the old lichess.org mobile app (lichobile), maintained by
+  akoerner. Not affiliated with or endorsed by lichess.org.
+
+# keep every version in the main index rather than moving old ones into an
+# archive repo, which would need a second URL to be served
+archive_older: 0
+
+# a self-hosted repo validates category names against this list
+categories:
+  - Games
