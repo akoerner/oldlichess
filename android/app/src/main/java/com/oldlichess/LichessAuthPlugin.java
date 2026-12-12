@@ -183,24 +183,33 @@ public class LichessAuthPlugin extends Plugin {
 
       return "(async function(){\n"
         + "  var report = function(o){ try { " + BRIDGE + ".report(JSON.stringify(o)) } catch (e) {} };\n"
+        + "  var turnstile = 'off';\n"
         + "  try {\n"
         + "    var payload = JSON.parse(" + payload + ");\n"
         + "    var el = document.querySelector('.cf-turnstile');\n"
         + "    if (el && window.turnstile && el.dataset.sitekey) {\n"
+        + "      turnstile = 'failed';\n"
         + "      var token = await new Promise(function(resolve){\n"
+        + "        var done = false;\n"
+        + "        var settle = function(v){ if (!done) { done = true; resolve(v) } };\n"
+        // long enough that a challenge needing a tap is still answerable after
+        // the WebView fades in
+        + "        setTimeout(function(){ settle(null) }, 25000);\n"
         + "        var host = document.createElement('div');\n"
-        + "        document.body.appendChild(host);\n"
+        + "        if (el.parentNode) el.parentNode.insertBefore(host, el);\n"
+        + "        else document.body.appendChild(host);\n"
         + "        try {\n"
-        + "          var id = window.turnstile.render(host, {\n"
+        // default execution mode runs the challenge on render and calls back
+        // with the token; calling execute() here instead throws
+        + "          window.turnstile.render(host, {\n"
         + "            sitekey: el.dataset.sitekey,\n"
-        + "            callback: resolve,\n"
-        + "            'error-callback': function(){ resolve(null) },\n"
-        + "            'timeout-callback': function(){ resolve(null) }\n"
+        + "            callback: settle,\n"
+        + "            'error-callback': function(){ settle(null) },\n"
+        + "            'timeout-callback': function(){ settle(null) }\n"
         + "          });\n"
-        + "          window.turnstile.execute(id);\n"
-        + "        } catch (e) { resolve(null) }\n"
+        + "        } catch (e) { settle(null) }\n"
         + "      });\n"
-        + "      if (token) payload['cf-turnstile-response'] = token;\n"
+        + "      if (token) { payload['cf-turnstile-response'] = token; turnstile = 'ok' }\n"
         + "    }\n"
         + "    var r = await fetch(" + url + ", {\n"
         + "      method: 'POST',\n"
@@ -212,9 +221,14 @@ public class LichessAuthPlugin extends Plugin {
         + "      },\n"
         + "      body: JSON.stringify(payload)\n"
         + "    });\n"
-        + "    report({ status: r.status, body: await r.text() });\n"
+        + "    report({\n"
+        + "      status: r.status,\n"
+        + "      body: await r.text(),\n"
+        + "      cf: r.headers.get('cf-mitigated') || '',\n"
+        + "      turnstile: turnstile\n"
+        + "    });\n"
         + "  } catch (e) {\n"
-        + "    report({ status: 0, body: String((e && e.message) || e) });\n"
+        + "    report({ status: 0, body: String((e && e.message) || e), cf: '', turnstile: turnstile });\n"
         + "  }\n"
         + "})()";
     }
@@ -229,10 +243,16 @@ public class LichessAuthPlugin extends Plugin {
       }
       final int status = parsed.optInt("status", 0);
       final String responseBody = parsed.optString("body", "");
-      handler.post(() -> finish(status, responseBody));
+      final String cf = parsed.optString("cf", "");
+      final String turnstile = parsed.optString("turnstile", "");
+      handler.post(() -> finish(status, responseBody, cf, turnstile));
     }
 
     private void finish(int status, String responseBody) {
+      finish(status, responseBody, "", "");
+    }
+
+    private void finish(int status, String responseBody, String cf, String turnstile) {
       if (settled) return;
       settled = true;
       handler.removeCallbacksAndMessages(null);
@@ -256,6 +276,8 @@ public class LichessAuthPlugin extends Plugin {
       JSObject result = new JSObject();
       result.put("status", status);
       result.put("body", responseBody);
+      result.put("cf", cf);
+      result.put("turnstile", turnstile);
       call.resolve(result);
     }
   }

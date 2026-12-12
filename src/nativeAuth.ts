@@ -6,6 +6,8 @@ import { hasNetwork } from './utils'
 interface NativeResponse {
   status: number
   body: string
+  cf: string
+  turnstile: 'off' | 'ok' | 'failed' | ''
 }
 
 interface LichessAuthPlugin {
@@ -20,14 +22,14 @@ interface LichessAuthPlugin {
 
 const LichessAuth = registerPlugin<LichessAuthPlugin>('LichessAuth')
 
-function parseBody(body: string): unknown {
+function describeFailure(res: NativeResponse): unknown {
+  if (res.cf !== '') return `Blocked by Cloudflare (${res.cf}).`
   try {
-    return JSON.parse(body)
+    return JSON.parse(res.body)
   } catch (_) {
-    if (/challenges\.cloudflare\.com|cf-turnstile|Just a moment/i.test(body)) {
-      return 'Blocked by Cloudflare.'
-    }
-    return body.trim().slice(0, 200)
+    // a rejected Turnstile is answered with the login page itself rather than
+    // a form error, so an html body here is not a parse failure
+    return `HTTP ${res.status}, turnstile ${res.turnstile || 'unknown'}.`
   }
 }
 
@@ -42,9 +44,8 @@ function nativePost<T>(path: string, body: string): Promise<T> {
     apiVersion: globalConfig.apiVersion,
   })
   .then(res => {
-    const parsed = parseBody(res.body)
-    if (res.status >= 200 && res.status < 300) return parsed as T
-    throw { status: res.status, body: parsed }
+    if (res.status >= 200 && res.status < 300) return JSON.parse(res.body) as T
+    throw { status: res.status, body: describeFailure(res) }
   })
   .catch((err: unknown) => {
     const e = err as Partial<ErrorResponse> | null | undefined
