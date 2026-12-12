@@ -29,7 +29,7 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onCreate(Bundle savedInstanceState) {
 
-    registerPlugins(Arrays.asList(FullScreenPlugin.class));
+    registerPlugins(Arrays.asList(FullScreenPlugin.class, LichessAuthPlugin.class));
 
     super.onCreate(savedInstanceState);
 
