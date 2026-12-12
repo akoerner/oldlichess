@@ -54,6 +54,16 @@ public class LichessAuthPlugin extends Plugin {
 
   private static final String COOKIE = "lila2";
   private static final String SESSION_KEY = "sessionId";
+  private static final int MAX_ATTEMPTS = 3;
+
+  /** "" off the form, the error text on it, or "unknown" when it carries none. */
+  private static final String PROBE =
+    "(function(){"
+      + "var f = document.querySelector('input[name=\"password\"]');"
+      + "if (!f) return '';"
+      + "var e = document.querySelector('.form-group.is-invalid .form-help, .error:not(.none)');"
+      + "return (e && e.textContent.trim()) || 'unknown';"
+      + "})()";
   private static final long DEFAULT_TIMEOUT_MS = 90000;
   private static final long REVEAL_AFTER_MS = 6000;
 
@@ -91,6 +101,7 @@ public class LichessAuthPlugin extends Plugin {
     private WebView webView;
     private boolean submitted = false;
     private boolean settled = false;
+    private int attempts = 0;
 
     Attempt(PluginCall call, String origin, String username, String password, String token, long timeout) {
       this.call = call;
@@ -179,29 +190,33 @@ public class LichessAuthPlugin extends Plugin {
         view.evaluateJavascript(
           "!!document.querySelector('input[name=\"password\"]')",
           value -> {
-            if (!submitted && !settled && "true".equals(value)) {
-              submitted = true;
-              view.evaluateJavascript(buildSubmitScript(), null);
-            }
+            if (!submitted && !settled && "true".equals(value)) submit(view);
           });
         return;
       }
 
       // Back on a page after submitting and with no session cookie: either the
       // challenge is still in play, or lila re-rendered the form with an error.
-      view.evaluateJavascript(
-        "(function(){"
-          + "var f = document.querySelector('input[name=\"password\"]');"
-          + "if (!f) return '';"
-          + "var e = document.querySelector('.form-group.is-invalid .form-help, .error:not(.none)');"
-          + "return (e && e.textContent.trim()) || 'unknown';"
-          + "})()",
-        value -> {
-          if (settled || value == null || "null".equals(value)) return;
-          String message = stripJsString(value);
-          if (message.isEmpty()) return;
-          fail("unknown".equals(message) ? "Sign in was refused." : message);
-        });
+      view.evaluateJavascript(PROBE, value -> {
+        if (settled || value == null || "null".equals(value)) return;
+        String message = stripJsString(value);
+        if (message.isEmpty()) return;
+        if ("unknown".equals(message)) {
+          // The form again with nothing wrong on it. Cloudflare clears a
+          // challenge by re-issuing the original url as a GET, so the post body
+          // is gone, but the clearance cookie it set lets the next one through.
+          if (attempts < MAX_ATTEMPTS) submit(view);
+          else fail("Cloudflare challenge did not clear after " + attempts + " attempts.");
+          return;
+        }
+        fail(message);
+      });
+    }
+
+    private void submit(WebView view) {
+      submitted = true;
+      attempts++;
+      view.evaluateJavascript(buildSubmitScript(), null);
     }
 
     private String buildSubmitScript() {
